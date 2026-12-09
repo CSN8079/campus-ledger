@@ -394,6 +394,13 @@
   eq(xp.stats.dataRows, xp.items.length + xp.stats.ignored + xp.stats.skipped, 'xlsx 的每一行也都有归宿');
 
   /* ---------- 24. 走势图：柱子基线统一 + 日期斜排 ---------- */
+  /* 样例账单是固定日期，而走势图按天还是按月只看区间跨度（超过 62 天就按月）。
+     这里用固定的自定义区间，不跟着「今天」变 —— 否则日子一久，「全部」的跨度
+     超过 62 天，走势图按设计切成了按月，下面针对「按天」的断言就会失效 */
+  const statsState24 = UI.state.stats;
+  const savedPeriod24 = { period: statsState24.period, custom: statsState24.custom };
+  statsState24.custom = { from: '2026-09-25', to: '2026-10-10' };
+  statsState24.period = 'custom';
   UI.go('stats');
   await wait(450);
   const trendEl = $('#view-stats .trend');
@@ -425,6 +432,19 @@
       ok(cs.fontFamily.toLowerCase().indexOf('mono') >= 0, '日期标签使用等宽字体，每个字符宽度一致');
     }
   }
+
+  /* 跨度超过 62 天：按月展示，标签横排（不斜排） */
+  statsState24.custom = { from: '2026-01-01', to: '2026-12-31' };
+  UI.renderStats();
+  await wait(350);
+  const monthEl = $('#view-stats .trend');
+  ok(!!monthEl && !monthEl.classList.contains('is-daily'), '跨度超过 62 天时按月展示');
+  const monthLabels = $('#view-stats .trend-labels');
+  const monthLabelH = monthLabels ? Math.round(monthLabels.getBoundingClientRect().height) : 0;
+  ok(!!$('#view-stats .trend-x') && monthLabelH <= 20, '按月展示时标签横排，不占斜排的高度（标签区高 ' + monthLabelH + 'px）');
+
+  statsState24.period = savedPeriod24.period;
+  statsState24.custom = savedPeriod24.custom;
 
   /* ---------- 25. 滚到底部时悬浮按钮不遮挡内容 ---------- */
   UI.go('stats');
