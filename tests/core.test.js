@@ -773,6 +773,72 @@ function catName(tx) { return tx.categoryName || '(未分类)'; }
   eq(AIm.log.length, 0, '清空后重新加载也是空的');
   await Store.removeManyTx([early24.id]);
 
+  /* ---------- 25. 从备份还原的账目，同步时不会被旧的删除标记再删一次 ---------- */
+  section('25. 从备份还原的账目，同步时不会被旧的删除标记再删一次');
+  const before25 = Store.tx.length;
+  const back25 = await Store.addTx({ type: 'expense', amount: 12.5, categoryName: '餐饮', counterparty: '食堂' });
+  const snap25 = JSON.parse(JSON.stringify(Store.exportObject()));
+  await Store.removeTx(back25.id);
+  const dead25 = Store.tombstones[back25.id];
+  ok(dead25 > 0, '删除后留下删除标记（别的设备据此也删掉这一笔）');
+  /* 电脑把这条删除标记同步回来 */
+  await Store.applyRemote({ tx: [], categories: [], tombstones: [{ id: back25.id, at: dead25 }] });
+  eq(Store.tx.filter((t) => t.id === back25.id).length, 0, '删除同步之后，本地没有这一笔');
+
+  /* 后悔了：从备份恢复（合并模式） */
+  await Store.importObject(snap25, 'merge');
+  const revived25 = Store.getTx(back25.id);
+  ok(!!revived25, '合并导入备份后，这一笔回来了');
+  ok(!!revived25 && revived25.restoredAt > dead25, '带着「还原时间」，并且晚于删除时间');
+  ok(!Store.tombstones[back25.id], '本地那条删除标记随之作废');
+  eq(Store.tx.length, before25 + 1, '别的账目没有重复导入');
+
+  /* 别的设备还留着旧的删除标记，同步时又推了回来：不能再把它删掉 */
+  const stale25 = { tx: [], categories: [], tombstones: [{ id: back25.id, at: dead25 }] };
+  eq(Store.diffRemote(stale25).willLeave, 0, '同步前的预估也不会把它算成「将要移除」');
+  await Store.applyRemote(stale25);
+  ok(!!Store.getTx(back25.id), '收到旧的删除标记之后，这一笔还在');
+  ok(!Store.tombstones[back25.id], '过期的删除标记没有被收下');
+  await Store.updateTx(back25.id, { amount: 13 });
+  ok(Store.getTx(back25.id).restoredAt > dead25, '之后修改这一笔，「还原时间」不会丢');
+
+  /* 「备份管理 → 还原」走的是覆盖模式 */
+  await Store.removeTx(back25.id);
+  const dead25b = Store.tombstones[back25.id];
+  ok(dead25b > revived25.restoredAt, '这次的删除时间排在还原时间之后');
+  eq(Store.tx.length, before25, '再删一次，本地没有了');
+  await Store.importObject(snap25, 'replace');
+  eq(Store.tx.filter((t) => t.id === back25.id).length, 1, '覆盖还原之后，这一笔又回来了');
+  await Store.applyRemote({ tx: [], categories: [], tombstones: [{ id: back25.id, at: dead25 }] });
+  ok(!!Store.getTx(back25.id), '收到更早的删除标记，还原回来的账目还在');
+  await Store.applyRemote({ tx: [], categories: [], tombstones: [{ id: back25.id, at: dead25b }] });
+  eq(Store.tx.filter((t) => t.id === back25.id).length, 0, '删除时间比还原时间晚的，照常删除');
+
+  /* 这台设备的时钟比「还原时间」还慢时，删除也得排在还原后面，否则删不掉 */
+  const skew25 = await Store.addTx({ type: 'expense', amount: 1, categoryName: '其他', restoredAt: Date.now() + 7 * 24 * 3600 * 1000 });
+  await Store.removeTx(skew25.id);
+  ok(Store.tombstones[skew25.id] > skew25.restoredAt, '删除时间排在还原时间之后（时钟慢了也不会压不住）');
+  await Store.importObject({ tx: [{ id: skew25.id, type: 'expense', amount: 1, categoryName: '其他', time: Date.now() }] }, 'merge');
+  ok(Store.tombstones[skew25.id] === undefined, '合并导入时把本地那条删除标记作废了');
+  ok(Store.getTx(skew25.id).restoredAt > skew25.restoredAt, '重新带上的「还原时间」排在本地删除标记之后');
+
+  /* 没有还原过的普通账目：删除标记照常生效（离线已久的设备不能把旧数据推回来） */
+  const plain25 = await Store.addTx({ type: 'expense', amount: 2, categoryName: '其他' });
+  eq(Store.getTx(plain25.id).restoredAt, 0, '正常记的账不带「还原时间」');
+  await Store.applyRemote({ tx: [], categories: [], tombstones: [{ id: plain25.id, at: Date.now() + 1000 }] });
+  eq(Store.tx.filter((t) => t.id === plain25.id).length, 0, '收到删除标记后照常移除');
+
+  /* 分类走同一套规则 */
+  const cat25 = Store.categories[0];
+  const cats25 = JSON.parse(JSON.stringify(Store.categories));
+  await Store.removeCategory(cat25.id);
+  const catDead25 = Store.tombstones[cat25.id];
+  await Store.importObject({ categories: cats25 }, 'merge');
+  ok(!!Store.getCategory(cat25.id) && Store.getCategory(cat25.id).restoredAt > catDead25, '删掉的分类从备份里找回来了');
+  ok(!Store.tombstones[cat25.id], '分类的删除标记也作废了');
+  await Store.applyRemote({ tx: [], categories: [], tombstones: [{ id: cat25.id, at: catDead25 }] });
+  ok(!!Store.getCategory(cat25.id), '收到旧的删除标记，分类还在');
+
   /* ---------- 汇总 ---------- */
   console.log('\n' + '='.repeat(52));
   console.log('测试完成：通过 ' + pass + ' 项，失败 ' + fail + ' 项');

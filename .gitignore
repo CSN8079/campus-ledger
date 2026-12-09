@@ -3,6 +3,9 @@
 android-build/
 tests/out/
 
+# ---- 一次性补丁脚本（源码改完就没用了，不入库；之前误提交过一次）----
+tools/_*.js
+
 # ---- Capacitor 方案（可选）产生的目录 ----
 node_modules/
 android/app/build/

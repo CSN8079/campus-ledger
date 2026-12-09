@@ -16,6 +16,7 @@ const dgram = require('node:dgram');
 
 const ROOT = path.join(__dirname, '..');
 const WEB_ROOT = path.join(ROOT, 'web');
+const PKG = require('../package.json');   // 版本号以 package.json 为准
 const CONFIG_FILE = process.env.JZB_CONFIG_FILE || path.join(ROOT, '.server.json');
 const DATA_FILE = process.env.JZB_DATA_FILE || path.join(ROOT, '.sync-data.json');
 const BACKUP_DIR = process.env.JZB_BACKUP_DIR || path.join(ROOT, 'backups');
@@ -245,6 +246,13 @@ function scheduleSave() {
 }
 
 /* 冲突解决：同一 id 取 updatedAt 更大的一方（后改的胜出） */
+/* 删除标记管不管得住一条记录：删除一律生效，只有一种例外 ——
+   这条记录是删除之后，用户又从备份里明确还原回来的（带着晚于删除时间的 restoredAt）。
+   规则和网页里 Store.revivedAfter 保持一致。 */
+function revivedAfter(rec, at) {
+  return !!rec && (Number(rec.restoredAt) || 0) > (Number(at) || 0);
+}
+
 function mergePayload(body) {
   const now = Date.now();
   const incomingTx = Array.isArray(body.tx) ? body.tx : [];
@@ -253,23 +261,32 @@ function mergePayload(body) {
 
   let pushed = 0;
 
-  incomingTx.forEach((item) => {
+  /* 收下一条记录。已经被删除的旧副本不要，免得被离线已久的设备推回来；
+     但删除之后又从备份还原回来的（restoredAt 更晚）除外，这时删除标记随之作废 */
+  const bringIn = function (bag, item) {
     if (!item || !item.id) return;
-    const cur = SYNC.tx[item.id];
-    if (!cur || (item.updatedAt || 0) > (cur.updatedAt || 0)) { SYNC.tx[item.id] = item; pushed++; }
-  });
-  incomingCats.forEach((item) => {
-    if (!item || !item.id) return;
-    const cur = SYNC.categories[item.id];
-    if (!cur || (item.updatedAt || 0) > (cur.updatedAt || 0)) { SYNC.categories[item.id] = item; pushed++; }
-  });
+    const dead = SYNC.tombstones[item.id] || 0;
+    if (dead && !revivedAfter(item, dead)) return;
+    const cur = bag[item.id];
+    if (cur && (item.updatedAt || 0) <= (cur.updatedAt || 0)) return;
+    bag[item.id] = item; pushed++;
+    if (dead) delete SYNC.tombstones[item.id];
+  };
+  incomingTx.forEach((item) => bringIn(SYNC.tx, item));
+  incomingCats.forEach((item) => bringIn(SYNC.categories, item));
 
-  /* 删除记录（墓碑）：只保留最晚的删除时间 */
+  /* 删除记录（墓碑）：只保留最晚的删除时间。
+     记录已经被明确还原（restoredAt 更晚）时，这条删除标记是过期的，不收 */
   incomingTombs.forEach((t) => {
     if (!t || !t.id) return;
-    if ((t.at || 0) > (SYNC.tombstones[t.id] || 0)) { SYNC.tombstones[t.id] = t.at || 0; pushed++; }
+    const at = t.at || 0;
+    if (at <= (SYNC.tombstones[t.id] || 0)) return;
+    if (revivedAfter(SYNC.tx[t.id], at) || revivedAfter(SYNC.categories[t.id], at)) return;
+    SYNC.tombstones[t.id] = at; pushed++;
   });
   Object.keys(SYNC.tombstones).forEach((id) => {
+    const dead = SYNC.tombstones[id];
+    if (revivedAfter(SYNC.tx[id], dead) || revivedAfter(SYNC.categories[id], dead)) return;
     if (SYNC.tx[id]) delete SYNC.tx[id];
     if (SYNC.categories[id]) delete SYNC.categories[id];
   });
@@ -610,7 +627,7 @@ async function handleRequest(req, res) {
     }
     if (urlPath === '/api/ping') {
       return sendJSON(res, 200, {
-        ok: true, app: '大学生活记账本', version: '1.0.0',
+        ok: true, app: '大学生活记账本', version: PKG.version,
         serverTime: Date.now(), txCount: Object.keys(SYNC.tx).length
       });
     }
@@ -709,7 +726,12 @@ async function handleRequest(req, res) {
 
   if (urlPath === '/') urlPath = '/index.html';
   const resolved = path.resolve(path.join(WEB_ROOT, urlPath));
-  if (!resolved.startsWith(path.resolve(WEB_ROOT))) {
+  /* 必须真的在 web/ 目录「里面」（或是它本身）：比较时带上结尾的路径分隔符。
+     只比开头的话，web-notes 这类同开头的兄弟目录也会被当成在 web/ 里。 */
+  const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const webRoot = fold(path.resolve(WEB_ROOT));
+  const target = fold(resolved);
+  if (target !== webRoot && !target.startsWith(webRoot + path.sep)) {
     res.writeHead(403); res.end('Forbidden'); return;
   }
 

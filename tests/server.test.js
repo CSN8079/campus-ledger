@@ -8,12 +8,14 @@ const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
+const PKG_VERSION = require('../package.json').version;
 const PORT = 18899;
 const BASE = 'http://127.0.0.1:' + PORT;
 const PW = '135790';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jzb-srv-'));
 const CFG = path.join(tmp, 'server.json');
 const DATA = path.join(tmp, 'data.json');
+const BACKUPS = path.join(tmp, 'backups');
 
 let pass = 0, fail = 0;
 function ok(c, m) { if (c) { pass++; console.log('  \u2713 ' + m); } else { fail++; console.log('  \u2717 ' + m); } }
@@ -45,11 +47,55 @@ function tx(id, amount, updatedAt, extra) {
   }, extra || {});
 }
 
+/* 把网页那一侧的 Store 原样跑在沙箱里（和 tests/core.test.js 同一套最小浏览器环境），
+   数据只存在内存里，用来和真实的服务器对跑整条同步链路 */
+function makeSandbox() {
+  const vm = require('node:vm');
+  const mem = new Map();
+  const quiet = { log() {}, warn() {}, error() {} };
+  const sb = {
+    console: quiet, TextDecoder: TextDecoder, TextEncoder: TextEncoder,
+    crypto: require('node:crypto').webcrypto,
+    setTimeout: setTimeout, clearTimeout: clearTimeout, setInterval: setInterval, clearInterval: clearInterval,
+    Date: Date, Math: Math, JSON: JSON,
+    indexedDB: undefined,
+    localStorage: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => { mem.set(k, String(v)); },
+      removeItem: (k) => { mem.delete(k); },
+      clear: () => mem.clear()
+    },
+    navigator: {},
+    document: {
+      createElement: () => ({ style: {}, setAttribute() {}, appendChild() {}, addEventListener() {}, remove() {} }),
+      createTextNode: (t) => ({ text: t })
+    }
+  };
+  sb.window = sb;
+  sb.self = sb;
+  vm.createContext(sb);
+  ['util', 'defaults', 'xlsx', 'db', 'store', 'stats', 'importer', 'report', 'ai', 'holiday'].forEach((name) => {
+    const file = path.join(ROOT, 'web', 'js', name + '.js');
+    vm.runInContext(fs.readFileSync(file, 'utf8'), sb, { filename: file });
+  });
+  return sb;
+}
+
+function postSync(body) {
+  return api('/api/sync', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+}
+
 (async () => {
-  /* 启动服务器（本机也要求口令，方便测试认证逻辑） */
+  /* 启动服务器（本机也要求口令，方便测试认证逻辑）。
+     配置、数据、备份、导入箱、配对端口全部指到临时目录 / 临时端口，
+     不碰项目里真实的 .server.json、.sync-data.json、backups/ */
   const proc = spawn(process.execPath,
     [path.join(ROOT, 'tools', 'serve.js'), '--port', String(PORT), '--password', PW, '--auth-all'],
     { env: Object.assign({}, process.env, { JZB_CONFIG_FILE: CFG, JZB_DATA_FILE: DATA,
+      JZB_BACKUP_DIR: BACKUPS, JZB_DISCOVER_PORT: String(PORT + 1),
       JZB_INBOX_DIR: path.join(tmp, 'inbox'), JZB_INBOX_INTERVAL: 700 }), stdio: 'ignore' });
 
   let up = false;
@@ -91,6 +137,25 @@ function tx(id, amount, updatedAt, extra) {
     eq(res.status, 200, '登录后可以调用接口');
     eq(j.txCount, 0, '服务器初始没有账目');
     ok(j.serverTime > 0, '返回服务器时间');
+    eq(j.version, PKG_VERSION, '返回当前版本号（' + PKG_VERSION + '）');
+
+    /* 静态文件只从 web/ 里拿：不能借着 web/ 的名义读到项目里的其它文件 */
+    const leaks = ['/..%5C.server.json', '/..%5C..%5C.server.json', '/%2e%2e/.server.json', '/..%5Ctools%5Cserve.js'];
+    for (let i = 0; i < leaks.length; i++) {
+      res = await api(leaks[i]);
+      const body = await res.text();
+      ok(body.indexOf('"password"') < 0 && body.indexOf('node:http') < 0, '读不到 web/ 之外的文件：' + leaks[i] + '（HTTP ' + res.status + '）');
+    }
+    /* 名字同样以 web 开头的兄弟目录，不能被当成在 web/ 里面 */
+    const probeDir = path.join(ROOT, 'web-probe-' + process.pid);
+    try {
+      fs.mkdirSync(probeDir);
+      fs.writeFileSync(path.join(probeDir, 'x.txt'), 'probe-secret-' + process.pid);
+      res = await api('/..%5C' + path.basename(probeDir) + '%5Cx.txt');
+      ok((await res.text()).indexOf('probe-secret-') < 0, '读不到 web/ 旁边同开头的目录（HTTP ' + res.status + '）');
+    } finally {
+      try { fs.rmSync(probeDir, { recursive: true, force: true }); } catch (e) { /* 忽略 */ }
+    }
 
     res = await api('/', { headers: { Accept: 'text/html' } });
     html = await res.text();
@@ -162,6 +227,30 @@ function tx(id, amount, updatedAt, extra) {
     j = await res.json();
     eq(j.tx.filter((x) => x.id === 'tx-2').length, 0, '已被删除的数据不会被旧设备重新推上来');
 
+    // 删除之后，用户又从备份里把这一笔还原回来：记录上带着 restoredAt
+    const back4 = tx('tx-2', 20, 1000);
+    back4.restoredAt = 4000;   // 比删除（5000）还早：不算还原
+    res = await postSync({ tx: [back4], categories: [], tombstones: [] });
+    j = await res.json();
+    eq(j.tx.filter((x) => x.id === 'tx-2').length, 0, '「还原时间」早于删除时间的，不算还原，照旧拦下');
+
+    back4.restoredAt = 6000;   // 晚于删除：以还原为准
+    res = await postSync({ tx: [back4], categories: [], tombstones: [] });
+    j = await res.json();
+    eq(j.tx.filter((x) => x.id === 'tx-2').length, 1, '从备份还原回来的账目会被接受');
+    eq(j.tombstones.filter((x) => x.id === 'tx-2').length, 0, '对应的删除标记随之作废');
+
+    // 别的设备还留着旧的删除标记，离线久了才推上来
+    res = await postSync({ tx: [], categories: [], tombstones: [{ id: 'tx-2', at: 5000 }] });
+    j = await res.json();
+    eq(j.tx.filter((x) => x.id === 'tx-2').length, 1, '别的设备推来旧的删除标记，已还原的账目不会被删');
+    eq(j.tombstones.filter((x) => x.id === 'tx-2').length, 0, '过期的删除标记不会被记下');
+
+    // 还原之后再删一次：照常删除
+    res = await postSync({ tx: [], categories: [], tombstones: [{ id: 'tx-2', at: 7000 }] });
+    j = await res.json();
+    eq(j.tx.filter((x) => x.id === 'tx-2').length, 0, '还原之后再删一次，照常删除');
+
     section('5. 设置同步');
     res = await api('/api/sync', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -197,6 +286,10 @@ function tx(id, amount, updatedAt, extra) {
     ok(fs.existsSync(DATA), '服务器把数据写入了磁盘文件');
     const saved = JSON.parse(fs.readFileSync(DATA, 'utf8'));
     ok(Object.keys(saved.tx).length === 2, '磁盘上保存了 2 条账目（共 3 条，删除 1 条）');
+    const bkFiles = fs.existsSync(BACKUPS) ? fs.readdirSync(BACKUPS).filter((f) => /^sync-.*\.json$/.test(f)) : [];
+    ok(bkFiles.length >= 1, '同步之后自动留了一份备份（' + bkFiles.length + ' 份，写在临时目录里，没碰真实的 backups/）');
+    const bkSaved = bkFiles.length ? JSON.parse(fs.readFileSync(path.join(BACKUPS, bkFiles[0]), 'utf8')) : null;
+    ok(!!bkSaved && bkSaved.kind === 'server-backup' && Array.isArray(bkSaved.tx), '备份文件里有全部账目，可以直接还原');
 
     section('8. 内置 AI 转发（手机可以借电脑的网去问 AI）');
     res = await fetch(BASE + '/api/ai', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -300,6 +393,42 @@ function tx(id, amount, updatedAt, extra) {
     ok(landed, '丢进导入箱的账单被自动导入（现在 ' + (j ? j.txCount : 0) + ' 条）');
     await sleep(1200);   // 入库之后才挪文件，等它挪完
     ok(fs.existsSync(path.join(inbox, '已导入')), '处理过的原文件被挪进「已导入」文件夹');
+
+    section('11. 整条链路：删除 → 同步 → 从备份还原 → 再同步');
+    /* 网页那一侧（Store）原样跑在沙箱里，和上面这个真实的服务器对话。
+       之前的问题：还原回来的账目，会被电脑上还留着的删除标记再删一遍，手机和电脑两边都没了。 */
+    const S = makeSandbox().Store;
+    await S.init();
+    const syncPhone = async () => {
+      const r = await postSync(S.syncSnapshot('test-phone', '测试手机'));
+      const remote = await r.json();
+      await S.applyRemote(remote);
+      return remote;
+    };
+    const a = await S.addTx({ type: 'expense', amount: 12.5, categoryName: '餐饮', counterparty: '食堂' });
+    await S.addTx({ type: 'expense', amount: 30, categoryName: '交通', counterparty: '地铁' });
+    await syncPhone();
+    const snap = JSON.parse(JSON.stringify(S.exportObject()));   // 相当于当时的自动备份快照
+    ok(snap.tx.some((x) => x.id === a.id), '快照里有这一笔');
+    await S.removeTx(a.id);
+    const deadAt = S.tombstones[a.id];
+    let remote = await syncPhone();
+    eq(remote.tx.filter((x) => x.id === a.id).length, 0, '手机上删掉一笔并同步，电脑上也没有了');
+
+    await S.importObject(snap, 'replace');                        // 和「备份管理 → 还原」走的是同一段代码
+    ok(S.tx.some((x) => x.id === a.id), '从快照还原之后，这一笔回来了');
+    remote = await syncPhone();
+    ok(S.tx.some((x) => x.id === a.id), '再同步一次，还原回来的账目还在手机上');
+    ok(remote.tx.some((x) => x.id === a.id), '电脑上也回来了');
+    eq(remote.tombstones.filter((x) => x.id === a.id).length, 0, '电脑上的删除标记已经作废');
+
+    remote = await (await postSync({ tx: [], categories: [], tombstones: [{ id: a.id, at: deadAt }] })).json();
+    ok(remote.tx.some((x) => x.id === a.id), '另一台设备推来旧的删除标记，也删不掉它');
+
+    await S.removeTx(a.id);
+    remote = await syncPhone();
+    eq(S.tx.filter((x) => x.id === a.id).length, 0, '还原之后再删一次，手机上没有了');
+    eq(remote.tx.filter((x) => x.id === a.id).length, 0, '电脑上也没有了');
 
   } catch (e) {
     fail++;

@@ -81,6 +81,8 @@
       hidden: !!t.hidden,
       source: t.source || 'manual',
       externalId: t.externalId || '',
+      /* 从备份里明确还原回来的时间（0 = 不是）。同步时凭它压过更早的删除标记 */
+      restoredAt: Number(t.restoredAt) > 0 ? Number(t.restoredAt) : 0,
       createdAt: t.createdAt || Date.now(),
       updatedAt: t.updatedAt || Date.now()
     };
@@ -106,6 +108,8 @@
       builtin: !!c.builtin,
       order: typeof c.order === 'number' ? c.order : (i || 0) * 10,
       idMigrated: !!c.idMigrated,
+      /* 含义同账目上的 restoredAt：从备份里明确还原回来的时间 */
+      restoredAt: Number(c.restoredAt) > 0 ? Number(c.restoredAt) : 0,
       updatedAt: c.updatedAt || Date.now()
     };
   }
@@ -249,7 +253,7 @@
     if (!cat) return;
     const used = Store.tx.filter((t) => t.categoryId === id).length;
     Store.categories = Store.categories.filter((c) => c.id !== id);
-    Store.addTombstone(id);
+    Store.addTombstone(id, cat.restoredAt);
     await DB.remove('categories', id);
     Store.reindex();
     Store.emit('categories');
@@ -344,17 +348,20 @@
   };
 
   Store.removeTx = async function (id) {
+    const gone = Store.getTx(id);
     Store.tx = Store.tx.filter((t) => t.id !== id);
     Store._txMap.delete(id);
-    Store.addTombstone(id);
+    Store.addTombstone(id, gone && gone.restoredAt);
     await DB.remove('tx', id);
     Store.emit('tx');
   };
 
   Store.removeManyTx = async function (ids) {
     const set = new Set(ids);
+    /* 先记下每笔的还原时间：删除标记得排在它后面（见 addTombstone） */
+    const revived = ids.map((id) => (Store.getTx(id) || {}).restoredAt || 0);
     Store.tx = Store.tx.filter((t) => !set.has(t.id));
-    ids.forEach((id) => Store.addTombstone(id));
+    ids.forEach((id, i) => Store.addTombstone(id, revived[i]));
     Store.reindex();
     await DB.removeMany('tx', ids);
     Store.emit('tx');
@@ -863,12 +870,26 @@
       await Store.clearAllData();
     }
 
+    /* 从备份里找回来的记录，盖一个「还原时间」。
+       之前删掉（并同步过）的账目，电脑和别的设备上还留着删除标记，
+       不做标记的话下次同步又会被删一遍。带上它，同步时就知道这是用户明确要找回来的。
+       本地如果还留着这条的删除标记，一并作废。 */
+    let tombDirty = false;
+    const stampRestored = function (id) {
+      const dead = Store.tombstones[id] || 0;
+      if (dead) { delete Store.tombstones[id]; tombDirty = true; }
+      return Math.max(Date.now(), dead + 1);
+    };
+
     // 分类：按 id 合并，同 id 覆盖
     const catMap = new Map(Store.categories.map((c) => [c.id, c]));
     const newCats = [];
     catIn.forEach((c) => {
       const nc = normalizeCategory(c);
-      if (!catMap.has(nc.id) || mode === 'replace') { catMap.set(nc.id, nc); newCats.push(nc); }
+      if (!catMap.has(nc.id) || mode === 'replace') {
+        nc.restoredAt = stampRestored(nc.id);
+        catMap.set(nc.id, nc); newCats.push(nc);
+      }
     });
     Store.categories = Array.from(catMap.values());
     if (newCats.length) await DB.putMany('categories', newCats);
@@ -880,11 +901,13 @@
     txIn.forEach((t) => {
       const nt = normalizeTx(t);
       if (txMap.has(nt.id)) { skipped++; return; }
+      nt.restoredAt = stampRestored(nt.id);
       txMap.set(nt.id, nt);
       newTx.push(nt);
     });
     Store.tx = Array.from(txMap.values());
     if (newTx.length) await DB.putMany('tx', newTx);
+    if (tombDirty) saveTombstonesSoon();
 
     // 设置
     if (setIn && mode === 'replace') {
@@ -938,10 +961,20 @@
           删除操作用「墓碑」记录，避免被另一台设备又把数据推回来。
      ============================================================ */
 
-  Store.addTombstone = function (id) {
+  Store.addTombstone = function (id, notBefore) {
     if (!id) return;
-    Store.tombstones[id] = Date.now();
+    /* 被删的记录如果是从备份还原回来的（带 restoredAt），删除时间得排在还原时间后面，
+       否则这条删除压不住还原（见 revivedAfter）。记录还在内存里时自己就能查到。 */
+    const rec = Store._txMap.get(id) || Store._catMap.get(id);
+    const floor = Math.max(Number(notBefore) || 0, rec ? (Number(rec.restoredAt) || 0) : 0);
+    Store.tombstones[id] = Math.max(Date.now(), floor + 1);
     saveTombstonesSoon();
+  };
+
+  /* 删除标记管不管得住一条记录：删除一律生效，只有一种例外 ——
+     这条记录是删除之后，用户又从备份里明确还原回来的（带着晚于删除时间的 restoredAt）。 */
+  Store.revivedAfter = function (rec, at) {
+    return !!rec && (Number(rec.restoredAt) || 0) > (Number(at) || 0);
   };
 
   /* 打包本地数据，准备发给服务器 / 另一台设备 */
@@ -969,7 +1002,8 @@
       if (!cur || (rt.updatedAt || 0) > (cur.updatedAt || 0)) willArrive++;
     });
     (result.tombstones || []).forEach((tb) => {
-      if (tb && Store._txMap.has(tb.id) && (tb.at || 0) > (Store.tombstones[tb.id] || 0)) willLeave++;
+      const cur = tb && Store._txMap.get(tb.id);
+      if (cur && (tb.at || 0) > (Store.tombstones[tb.id] || 0) && !Store.revivedAfter(cur, tb.at)) willLeave++;
     });
     return { willArrive: willArrive, willLeave: willLeave, remoteTotal: remoteTx.size };
   };
@@ -982,7 +1016,14 @@
     const removedIds = new Set();
     (result.tombstones || []).forEach((tb) => {
       if (!tb || !tb.id) return;
-      if ((tb.at || 0) > (Store.tombstones[tb.id] || 0)) Store.tombstones[tb.id] = tb.at || 0;
+      const at = tb.at || 0;
+      /* 本地这份是删除之后又从备份还原回来的：以还原为准，不删；
+         这条过期的删除标记也不收，本地留着的那条一并作废 */
+      if (Store.revivedAfter(Store.getTx(tb.id), at) || Store.revivedAfter(Store.getCategory(tb.id), at)) {
+        if (Store.tombstones[tb.id]) delete Store.tombstones[tb.id];
+        return;
+      }
+      if (at > (Store.tombstones[tb.id] || 0)) Store.tombstones[tb.id] = at;
       removedIds.add(tb.id);
     });
     if (removedIds.size) {
@@ -1036,6 +1077,12 @@
 
     saveTombstonesSoon();
     Store.reindex();
+    /* 本地留着的记录如果已经压过了某条删除标记（还原过），那条标记一并作废，
+       免得下次同步又把它推给别的设备 */
+    Object.keys(Store.tombstones).forEach((id) => {
+      const dead = Store.tombstones[id];
+      if (Store.revivedAfter(Store.getTx(id), dead) || Store.revivedAfter(Store.getCategory(id), dead)) delete Store.tombstones[id];
+    });
     // 另一台设备可能推上来同一分类的另一份，这里再合并一次
     const fixed = await Store.normalizeCategories();
     if (fixed && fixed.changed) stat.catMerged = fixed.changed;
@@ -1176,6 +1223,13 @@
   Store.wipeAll = async function () {
     const txIds = Store.tx.map((t) => t.id);
     const catIds = Store.categories.map((c) => c.id);
+    /* 删除标记要排在「还原时间」后面（见 addTombstone），
+       否则从备份还原过的记录，这次清除在别的设备上压不住 */
+    const now = Date.now();
+    const deadAt = (rec) => Math.max(now, (Number(rec.restoredAt) || 0) + 1);
+    const marks = {};
+    Store.tx.forEach((t) => { marks[t.id] = deadAt(t); });
+    Store.categories.forEach((c) => { marks[c.id] = deadAt(c); });
 
     await DB.clearAll();
 
@@ -1188,9 +1242,7 @@
     Store.settings.activeSemesterId = sem.id;
     Store.settingsUpdatedAt = 0;
 
-    Store.tombstones = {};
-    const now = Date.now();
-    txIds.concat(catIds).forEach((id) => { Store.tombstones[id] = now; });
+    Store.tombstones = marks;
 
     Store.reindex();
     await Store.saveSettings();
